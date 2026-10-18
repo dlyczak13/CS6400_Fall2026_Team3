@@ -1,0 +1,9 @@
+# Ignore raw downloaded datasets and extracted archives
+datasets/
+
+# Ignore local processed JSONL artifacts
+data/
+
+# Ignore Python cache files
+__pycache__/
+*.pyc
