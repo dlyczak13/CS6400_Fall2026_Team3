@@ -3,6 +3,31 @@ Semester Project for CS 6400, fall 2026
 
 Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipynb` for the end-to-end driver.
 
+## Progress
+
+| # | Component | Status | Code |
+|---|---|---|---|
+| 1 | Dataset loading (corpus + gold labels) | Complete | `ingestion_qasper.py`, `ingestion_beir.py` |
+| – | Structure-aware chunking | Complete | `structure_aware_chunking.py` |
+| 2 | BM25 baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
+| 3 | Dense retrieval (MiniLM) baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
+| 4 | Evaluation framework | Partial: retrieval metrics and retrieval latency for the baselines are in `baselines.py`; answer F1 and end-to-end latency are not in the repo yet | `baselines.py` |
+| 5 | Hybrid fusion (RRF) | Not in repo yet | |
+| 6 | Query rewriting | Not in repo yet | |
+| 7 | Cross-encoder reranking | Not in repo yet | |
+| 8 | Answer generation with provenance | Not in repo yet | |
+
+### Baseline results (test splits)
+
+| Method | QASPER evidence Recall@1 | @5 | @10 | SciFact nDCG@10 | SciFact Recall@100 | Retrieval latency, median / P95 |
+|---|---|---|---|---|---|---|
+| BM25 | 0.211 | 0.583 | 0.774 | 0.641 | 0.867 | 0.3 / 0.3 ms (QASPER), 12 / 24 ms (SciFact) |
+| Dense (MiniLM) | 0.319 | 0.681 | 0.835 | 0.663 | 0.947 | 2.9 / 3.4 ms (QASPER), 3.7 / 5.2 ms (SciFact) |
+
+- QASPER: 1,451 test questions, 1,309 scored (the rest have no body-text evidence: unanswerable, or evidence only in figure/table captions). Search is limited to the question's paper. Evidence Recall@k is the share of gold evidence paragraphs found in the top-k chunks, using the annotator whose evidence is best covered.
+- SciFact: all 300 test queries over the 5,183-document corpus. Chunks are mapped to their document, which takes the rank of its best chunk. Published reference points: BM25 0.665 and MiniLM about 0.645 nDCG@10.
+- Latency was measured on an Apple M5 Pro (dense queries encoded on MPS) and covers retrieval only, not query rewriting or generation.
+
 ## Chunking
 
 [`structure_aware_chunking.py`](./structure_aware_chunking.py) splits normalized QASPER or BEIR data into section-based text chunks. It prefers paragraph breaks and overlaps neighboring chunks.
@@ -20,6 +45,7 @@ Chunks are saved to `data/chunks/<input-name>_chunks.json`. Each JSONL row inclu
 3. Download and normalize the dataset, and save its gold labels.
 4. Create chunks in `data/chunks/` (sized for MiniLM, see the chunk size note below) and preview up to five.
 5. Build the BM25 and dense indexes in `data/indexes/` and run a sample search with each.
+6. Run the BM25 and dense baselines over every test question and print their metrics.
 
 In Colab, place the project in `MyDrive/CS6400_Fall2026_Team3`.
 
@@ -30,7 +56,7 @@ python3 -m venv .venv && source .venv/bin/activate   # Python 3.10–3.12
 pip install -r requirements.txt
 ```
 
-## Pipeline (Phase 1: data prep and indexing)
+## Pipeline
 
 ```bash
 # 1. Ingest: parsed corpus + gold labels into data/
@@ -44,7 +70,12 @@ python3 structure_aware_chunking.py data/qasper_test_parsed_corpus.jsonl \
 
 # 3. Build BM25 + dense indexes into data/indexes/qasper_test/
 python3 build_indexes.py data/chunks/qasper_test_parsed_corpus_chunks.jsonl
+
+# 4. Run the BM25 and dense baselines (run files + metrics in data/runs/)
+python3 baselines.py qasper               # or: python3 baselines.py scifact
 ```
+
+Each baseline writes `data/runs/<name>_<method>.jsonl`: one line per question with its ranked chunks (`rank`, `chunk_id`, `doc_id`, `score`, `paragraph_ids`) and retrieval latency. Fusion, reranking and evaluation can read these files directly. Metrics for all methods go to `data/runs/<name>_baselines.json`.
 
 Search from Python:
 
