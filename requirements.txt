@@ -1,2 +1,6 @@
 beir
 transformers
+sentence-transformers
+rank_bm25
+numpy
+requests
