@@ -1,7 +1,7 @@
 """
 ingestion_beir.py: Downloader and parser for BEIR datasets (e.g., SciFact, NFCorpus).
 Usage: python3 ingestion_beir.py <dataset_name> <split>
-Example: python3 ingestion_beir.py scifact train
+Example: python3 ingestion_beir.py scifact test
 """
 
 import os
@@ -26,10 +26,11 @@ class ParsedPaper:
     sections: List[Section]
 
 
-def parse_beir_corpus(dataset_name = "scifact", split = "train"):
+def parse_beir_corpus(dataset_name = "scifact", split = "test"):
     """
     Downloads BEIR dataset, normalizes it, 
-    and saves it to a unified JSONL schema
+    and saves it to a unified JSONL schema.
+    Queries and relevance judgements (qrels) for the split are saved alongside.
     """
     print(f"Downloading BEIR dataset: {dataset_name}...")
     url = f"https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{dataset_name}.zip"
@@ -71,11 +72,26 @@ def parse_beir_corpus(dataset_name = "scifact", split = "train"):
 
     print(f"Successfully processed and saved {paper_count} documents from BEIR ({dataset_name})!")
 
+    queries_file = os.path.join(output_dir, f"beir_{dataset_name}_{split}_queries.jsonl")
+    with open(queries_file, "w", encoding = "utf-8") as f:
+        for query_id, query_text in queries.items():
+            f.write(json.dumps({"query_id": str(query_id), "text": query_text}) + "\n")
+
+    qrels_file = os.path.join(output_dir, f"beir_{dataset_name}_{split}_qrels.jsonl")
+    qrel_count = 0
+    with open(qrels_file, "w", encoding = "utf-8") as f:
+        for query_id, judged_docs in qrels.items():
+            for doc_id, score in judged_docs.items():
+                f.write(json.dumps({"query_id": str(query_id), "doc_id": str(doc_id), "score": score}) + "\n")
+                qrel_count += 1
+
+    print(f"Saved {len(queries)} queries to {queries_file} and {qrel_count} qrels to {qrels_file}")
+
 
 def main():
     # Defaults if no arguments provided
     dataset_name = "scifact"
-    split = "train"
+    split = "test"
     
     if len(sys.argv) > 1:
         dataset_name = sys.argv[1].strip().lower()

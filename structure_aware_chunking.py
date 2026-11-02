@@ -91,6 +91,19 @@ def _section_records(document: dict[str, Any]) -> list[tuple[str, list[str]]]:
     return records
 
 
+def paragraph_id(doc_id: str, section_index: int, paragraph_index: int) -> str:
+    """Stable ID for a paragraph; both indices are 1-based, as in chunk records."""
+    return f"{doc_id}::s{section_index:03d}::p{paragraph_index:03d}"
+
+
+def iter_paragraphs(document: dict[str, Any]):
+    """Yield (paragraph_id, section_name, paragraph_text) using the chunker's numbering."""
+    doc_id = str(document.get("doc_id", ""))
+    for section_index, (section_name, paragraphs) in enumerate(_section_records(document), start=1):
+        for paragraph_index, paragraph in enumerate(paragraphs, start=1):
+            yield paragraph_id(doc_id, section_index, paragraph_index), section_name, paragraph
+
+
 def _paragraph_boundaries(
     paragraphs: list[str], text: str, offsets: list[tuple[int, int]]
 ) -> tuple[list[int], list[tuple[int, int]]]:
@@ -232,6 +245,16 @@ def chunk_document(
                 "token_count": chunk["token_count"],
                 "paragraph_start": chunk["paragraph_start"],
                 "paragraph_end": chunk["paragraph_end"],
+                "paragraph_ids": (
+                    [
+                        paragraph_id(doc_id, section_index, paragraph_index)
+                        for paragraph_index in range(
+                            chunk["paragraph_start"], chunk["paragraph_end"] + 1
+                        )
+                    ]
+                    if chunk["paragraph_start"] is not None
+                    else []
+                ),
             }
             if source_file is not None:
                 record["source_file"] = source_file

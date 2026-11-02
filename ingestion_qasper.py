@@ -11,6 +11,7 @@ import sys
 import re
 from dataclasses import dataclass, asdict
 from typing import List
+from structure_aware_chunking import iter_paragraphs
 
 # Configuration mapping choices to archives and extracted filenames
 DATASET_CONFIG = {
@@ -103,6 +104,69 @@ def parse_paper(pid, paper) -> ParsedPaper:
     )
 
 
+def answer_type(answer) -> str:
+    """
+    Categorizes an annotation the same way as the official QASPER evaluator.
+    """
+    if answer.get('unanswerable'):
+        return "none"
+    if answer.get('extractive_spans'):
+        return "extractive"
+    if answer.get('free_form_answer'):
+        return "abstractive"
+    if answer.get('yes_no') is not None:
+        return "boolean"
+    return "none"
+
+
+def parse_qas(pid, paper, parsed_paper: ParsedPaper) -> List[dict]:
+    """
+    Extracts questions and gold answers for a paper. Evidence paragraphs are
+    mapped to the stable paragraph IDs used in chunk records; evidence that is
+    not body text (figure/table captions) or that was dropped during cleaning
+    is kept separately as text.
+    """
+    text_to_paragraph_id = {}
+    for paragraph_id, _, text in iter_paragraphs(asdict(parsed_paper)):
+        text_to_paragraph_id.setdefault(text, paragraph_id)
+
+    records = []
+    for qa in paper.get('qas', []):
+        answers = []
+        for annotation in qa.get('answers', []):
+            answer = annotation.get('answer', {})
+            evidence_ids = []
+            float_evidence = []
+            unmatched_evidence = []
+            for evidence in answer.get('evidence', []):
+                evidence = evidence.strip()
+                if evidence.startswith("FLOAT SELECTED"):
+                    float_evidence.append(evidence)
+                elif evidence in text_to_paragraph_id:
+                    evidence_ids.append(text_to_paragraph_id[evidence])
+                elif evidence:
+                    unmatched_evidence.append(evidence)
+
+            answers.append({
+                "answer_type": answer_type(answer),
+                "unanswerable": answer.get('unanswerable', False),
+                "extractive_spans": answer.get('extractive_spans', []),
+                "yes_no": answer.get('yes_no'),
+                "free_form_answer": answer.get('free_form_answer', ''),
+                "evidence_paragraph_ids": evidence_ids,
+                "float_evidence": float_evidence,
+                "unmatched_evidence": unmatched_evidence
+            })
+
+        records.append({
+            "question_id": qa.get('question_id', ''),
+            "doc_id": str(pid),
+            "question": qa.get('question', '').strip(),
+            "answers": answers
+        })
+    return records
+
+
 def process_split(split_name):
     """
     Downloads, extracts, parses, and saves a QASPER split as JSONL.
@@ -135,18 +199,25 @@ def process_split(split_name):
         qasper_data = json.load(f)
     
     output_file = f"data/qasper_{split_name}_parsed_corpus.jsonl"
+    qas_file = f"data/qasper_{split_name}_qas.jsonl"
     os.makedirs("data", exist_ok=True)
 
     paper_count = 0
+    question_count = 0
     # Stream-write line by line using JSON Lines (.jsonl)
-    with open(output_file, "w", encoding="utf-8") as f:
+    with open(output_file, "w", encoding="utf-8") as f, open(qas_file, "w", encoding="utf-8") as qf:
         for pid, paper in qasper_data.items():
             parsed_paper_obj = parse_paper(pid, paper)
             # Convert dataclass to dictionary and dump as a single line JSON string
             f.write(json.dumps(asdict(parsed_paper_obj)) + "\n")
             paper_count += 1
 
-    print(f"Successfully saved {paper_count} parsed papers to {output_file}!\n")
+            for qa_record in parse_qas(pid, paper, parsed_paper_obj):
+                qf.write(json.dumps(qa_record) + "\n")
+                question_count += 1
+
+    print(f"Successfully saved {paper_count} parsed papers to {output_file}!")
+    print(f"Successfully saved {question_count} questions to {qas_file}!\n")
 
 
 def main():
