@@ -36,25 +36,55 @@ Defaults: 250–400 tokens per chunk, targeting 300, with 50 tokens of overlap. 
 
 Chunks are saved to `data/chunks/<input-name>_chunks.json`. Each JSONL row includes the document and section IDs, chunk text and token count, paragraph range and IDs, and source filename.
 
+## Setup
+
+The notebook runs in either of two places. Its first cell detects which one and sets the project folder accordingly, so no code changes are needed for either option.
+
+### Option A: Google Colab
+
+No local install needed. Requirements are installed into the Colab runtime by the notebook.
+
+1. Put the whole project folder (all `.py` files, `requirements.txt` and `main.ipynb`) in your Google Drive at `MyDrive/CS6400_Fall2026_Team3`. For example, in a Colab cell:
+   ```
+   from google.colab import drive; drive.mount('/content/drive')
+   !git clone https://github.com/dlyczak13/CS6400_Fall2026_Team3.git /content/drive/MyDrive/CS6400_Fall2026_Team3
+   ```
+   If the repo is private, cloning needs a GitHub personal access token. Alternatively, upload the folder to Drive by hand.
+2. Open `main.ipynb` from that folder in Colab and run all cells.
+   - Cell 1 mounts Drive and approves access (a Google sign-in pop-up appears).
+   - Cell 2 installs `requirements.txt`. This happens on every new Colab session, since the runtime is reset.
+3. Downloaded datasets, chunks, indexes and baseline results are saved in `datasets/` and `data/` inside the Drive folder, so they survive between sessions.
+
+Optional: choose **Runtime → Change runtime type → GPU** to make building the dense index faster. It also works on CPU.
+
+### Option B: Local (VS Code or Jupyter)
+
+Install once into a virtual environment in the repo folder. Use Python 3.10–3.12; the project was tested with 3.12, and newer versions may not have PyTorch builds yet.
+
+1. From the repo folder, create the environment and install the requirements:
+   ```bash
+   python3.12 -m venv .venv          # or: uv venv --python 3.12 .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt   # or: uv pip install -r requirements.txt
+   ```
+2. Open `main.ipynb` in VS Code. In **Select Kernel** (top right), choose **Python Environments → `.venv`**. If you use Jupyter instead, start it from the repo folder with the environment activated.
+3. Run all cells.
+   - Cell 1 detects local mode and uses the repo folder as the project directory. It stops with an error if the notebook isn't started from the repo folder.
+   - Cell 2 skips installing, since everything is already in `.venv`.
+4. Outputs go to `datasets/` and `data/` in the repo folder. Both are git-ignored, as is `.venv/`.
+
+The scripts also run from the command line in `.venv` without the notebook; see [Pipeline](#pipeline).
+
 ## `main.ipynb`
 
-[`main.ipynb`](./main.ipynb) runs the full workflow in Google Colab:
+[`main.ipynb`](./main.ipynb) runs the full workflow:
 
-1. Mount Google Drive and install requirements.
+1. Set up for Colab or local mode, and install requirements (Colab only).
 2. Choose QASPER or BEIR. Defaults are QASPER `test` and BEIR `scifact` `test`.
 3. Download and normalize the dataset, and save its gold labels.
 4. Create chunks in `data/chunks/` (sized for MiniLM, see the chunk size note below) and preview up to five.
 5. Build the BM25 and dense indexes in `data/indexes/` and run a sample search with each.
 6. Run the BM25 and dense baselines over every test question and print their metrics.
-
-In Colab, place the project in `MyDrive/CS6400_Fall2026_Team3`.
-
-## Setup
-
-```bash
-python3 -m venv .venv && source .venv/bin/activate   # Python 3.10–3.12
-pip install -r requirements.txt
-```
 
 ## Pipeline
 
