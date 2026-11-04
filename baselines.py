@@ -84,6 +84,10 @@ def evidence_recall(ranked_paragraph_ids: list[list[str]], gold: list[list[str]]
     found = {pid for paragraph_ids in ranked_paragraph_ids[:k] for pid in paragraph_ids}
     return max(len(set(evidence) & found) / len(set(evidence)) for evidence in gold)
 
+def evidence_precision(ranked_paragraph_ids: list[list[str]], gold: list[list[str]], k: int) -> float:
+    found = {pid for paragraph_ids in ranked_paragraph_ids[:k] for pid in paragraph_ids}
+    return max(len(set(evidence) & found) / k for evidence in gold)
+
 
 def ndcg_at_k(ranked_doc_ids: list[str], relevance: dict[str, int], k: int) -> float:
     dcg = sum(relevance.get(doc_id, 0) / math.log2(rank + 2) for rank, doc_id in enumerate(ranked_doc_ids[:k]))
@@ -95,6 +99,13 @@ def ndcg_at_k(ranked_doc_ids: list[str], relevance: dict[str, int], k: int) -> f
 def recall_at_k(ranked_doc_ids: list[str], relevance: dict[str, int], k: int) -> float:
     relevant = {doc_id for doc_id, score in relevance.items() if score > 0}
     return len(relevant & set(ranked_doc_ids[:k])) / len(relevant) if relevant else 0.0
+
+def precision_at_k(ranked_doc_ids: list[str], relevance: dict[str, int], k: int) -> float:
+    relevant = {doc_id for doc_id, score in relevance.items() if score > 0}
+    return len(relevant & set(ranked_doc_ids[:k])) / k if relevant else 0.0
+
+def f1_score(recall: float, precision: float) -> float:
+    return ((2 * recall * precision) / (recall + precision)) if recall + precision > 0 else 0.0
 
 
 def latency_stats(latencies_ms: list[float]) -> dict[str, float]:
@@ -143,11 +154,21 @@ def run_method(dataset: str, retriever, queries: list[dict[str, Any]], run_path:
                     continue
                 ranked = [result.chunk["paragraph_ids"] for result in results]
                 for k in QASPER_RECALL_KS:
-                    scores[f"evidence_recall@{k}"].append(evidence_recall(ranked, query["gold"], k))
+                    recall = evidence_recall(ranked, query["gold"], k)
+                    precision = evidence_recall(ranked, query["gold"], k)
+                    f1 = f1_score(recall, precision)
+                    scores[f"evidence_recall@{k}"].append(recall)
+                    scores[f"evidence_precision@{k}"].append(precision)
+                    scores[f"evidence_f1@{k}"].append(f1)
             else:
+                recall = recall_at_k(ranked_docs, query["gold"], 100)
+                precision = precision_at_k(ranked_docs, query["gold"], 100)
+                f1 = f1_score(recall, precision)
                 ranked_docs = list(dict.fromkeys(result.doc_id for result in results))[:SCIFACT_DOC_K]
                 scores["ndcg@10"].append(ndcg_at_k(ranked_docs, query["gold"], 10))
-                scores["recall@100"].append(recall_at_k(ranked_docs, query["gold"], 100))
+                scores["recall@100"].append(recall)
+                scores["precision@100"].append(precision)
+                scores["f1@100"].append(f1)
 
     summary: dict[str, Any] = {name: round(float(np.mean(values)), 4) for name, values in scores.items()}
     summary["num_queries"] = len(queries)
