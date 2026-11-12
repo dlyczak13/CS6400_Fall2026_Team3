@@ -12,7 +12,7 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 | 2 | BM25 baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
 | 3 | Dense retrieval (MiniLM) baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
 | 4 | Evaluation framework | Partial: retrieval metrics and retrieval latency for the baselines are in `baselines.py`; answer F1 in `evaluation.py`; BERTScore and end-to-end latency are not in the repo yet | `baselines.py`, `evaluation.py` |
-| 5 | Hybrid fusion (RRF) | Not in repo yet | |
+| 5 | Hybrid fusion (RRF) | Complete | `rrf_fusion.py` |
 | 6 | Query rewriting | Not in repo yet | |
 | 7 | Cross-encoder reranking | Not in repo yet | |
 | 8 | Answer generation with provenance | Not in repo yet | |
