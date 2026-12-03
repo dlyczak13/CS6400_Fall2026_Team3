@@ -13,7 +13,7 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 | 3 | Dense retrieval (MiniLM) baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
 | 4 | Evaluation framework | Partial: retrieval metrics and retrieval latency for the baselines are in `baselines.py`; answer F1 in `evaluation.py`; BERTScore and end-to-end latency are not in the repo yet | `baselines.py`, `evaluation.py` |
 | 5 | Hybrid fusion (RRF) | Complete | `rrf_fusion.py` |
-| 6 | Query rewriting | Not in repo yet | |
+| 6 | Query rewriting | Complete | `query_rewriting.py` |
 | 7 | Cross-encoder reranking | Not in repo yet | |
 | 8 | Answer generation with provenance | Not in repo yet | |
 
@@ -85,6 +85,7 @@ The scripts also run from the command line in `.venv` without the notebook; see 
 4. Create chunks in `data/chunks/` (sized for MiniLM, see the chunk size note below) and preview up to five.
 5. Build the BM25 and dense indexes in `data/indexes/` and run a sample search with each.
 6. Run the BM25 and dense baselines over every test question and print their metrics.
+7. Rewrite the sample question and search the fused rewrites with BM25.
 
 ## Pipeline
 
@@ -103,6 +104,9 @@ python3 build_indexes.py data/chunks/qasper_test_parsed_corpus_chunks.jsonl
 
 # 4. Run the BM25 and dense baselines (run files + metrics in data/runs/)
 python3 baselines.py qasper               # or: python3 baselines.py scifact
+
+# 5. Rewrite questions into retrieval queries (data/runs/<name>_rewritten_queries.jsonl)
+python3 query_rewriting.py qasper         # or: python3 query_rewriting.py scifact
 ```
 
 Each baseline writes `data/runs/<name>_<method>.jsonl`: one line per question with its ranked chunks (`rank`, `chunk_id`, `doc_id`, `score`, `paragraph_ids`) and retrieval latency. Fusion, reranking and evaluation can read these files directly. Metrics for all methods go to `data/runs/<name>_baselines.json`.
@@ -115,6 +119,26 @@ dense = DenseRetriever("data/indexes/qasper_test")
 results = dense.search("What dataset do they use?", k=5, doc_ids=["1911.10742"])
 ```
 
+## Query rewriting
+
+[`query_rewriting.py`](./query_rewriting.py) turns a question into the queries that BM25 and dense search should run. The original question is kept. A question also gets a keyword form (leading question words and function words removed) and, when it joins two clauses with "and", each clause as its own query. Claims such as SciFact statements are not questions, so they stay as a single query.
+
+`search_rewritten` runs every rewrite through one retriever and fuses the chunk lists with reciprocal rank fusion (`hybrid_retrieval.py`). The fused score is the RRF score.
+
+```python
+from query_rewriting import rewrite_query, search_rewritten
+from retrievers import BM25Retriever
+
+rewrite_query("What dataset do they use and how is it split?")
+# ['What dataset do they use and how is it split?',
+#  'dataset use split',
+#  'What dataset do they use',
+#  'how is it split']
+
+bm25 = BM25Retriever("data/indexes/qasper_test")
+results = search_rewritten(bm25, "What dataset do they use?", k=5, doc_ids=["1911.10742"])
+```
+
 ## Data formats
 
 | File | One line per | Key fields |
@@ -123,6 +147,7 @@ results = dense.search("What dataset do they use?", k=5, doc_ids=["1911.10742"])
 | `qasper_*_qas.jsonl` | question | `question_id`, `doc_id`, `question`, `answers[{answer_type, extractive_spans, free_form_answer, yes_no, evidence_paragraph_ids, float_evidence, unmatched_evidence}]` |
 | `beir_*_queries.jsonl` / `beir_*_qrels.jsonl` | query / judgement | `query_id`, `text` / `query_id`, `doc_id`, `score` |
 | `data/chunks/*_chunks.jsonl` | chunk | `chunk_id`, `doc_id`, `section_name`, `chunk_text`, `token_count`, `paragraph_ids` |
+| `data/runs/*_rewritten_queries.jsonl` | question | `query_id`, `query`, `rewrites` (original first) |
 
 Paragraph IDs (`<doc_id>::s<section>::p<paragraph>`, 1-based, abstract = `s001`) link QASPER gold evidence to chunks.
 
