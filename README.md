@@ -11,7 +11,7 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 | – | Structure-aware chunking | Complete | `structure_aware_chunking.py` |
 | 2 | BM25 baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
 | 3 | Dense retrieval (MiniLM) baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
-| 4 | Evaluation framework | Partial: retrieval metrics (Recall/Precision/F1@k, MRR, nDCG) and retrieval latency in `baselines.py`; token-level answer F1 in `evaluation.py`; answer F1, cited-evidence F1 and end-to-end latency in `answer_generation.py`; BERTScore is not in the repo yet | `baselines.py`, `evaluation.py`, `answer_generation.py` |
+| 4 | Evaluation framework | Complete: retrieval metrics (Recall/Precision/F1@k, MRR, nDCG) and per-stage latency in `baselines.py` and `pipeline.py`; token-level answer F1 and BERTScore in `evaluation.py`; answer scoring, cited-evidence F1 and end-to-end latency in `answer_generation.py` | `baselines.py`, `pipeline.py`, `evaluation.py`, `answer_generation.py` |
 | 5 | Hybrid fusion (RRF) | Complete | `hybrid_retrieval.py`, `rrf_fusion.py`, `pipeline.py` |
 | 6 | Query rewriting (rule-based and LLM) | Complete | `query_rewriting.py`, `llm.py` |
 | 7 | Cross-encoder reranking | Complete | `cross_encoder.py` |
@@ -96,7 +96,7 @@ The scripts also run from the command line in `.venv` without the notebook; see 
 4. Create chunks in `data/chunks/` (sized for MiniLM, see the chunk size note below) and preview up to five.
 5. Build the BM25 and dense indexes in `data/indexes/` and run a sample search with each.
 6. Run the BM25 and dense baselines over every test question and print their metrics.
-7. Rewrite the sample question with the rules and search the fused rewrites with BM25, then rerank them with the cross-encoder. A token F1 example follows.
+7. Rewrite the sample question with the rules and search the fused rewrites with BM25, then rerank them with the cross-encoder. An example then compares token F1 and BERTScore on a paraphrase.
 8. Load the chat LLM, run the sample question through the full pipeline, then run and score every pipeline configuration (`PIPELINE_CONFIGS`, all six by default) over the test questions.
 9. Answer the sample question from the full pipeline's chunks, then generate and score answers for the dense baseline and the full pipeline (`ANSWER_RUNS`). QASPER only.
 
@@ -127,6 +127,7 @@ python3 pipeline.py qasper --configs hybrid_rerank full --limit 50   # a subset,
 # 6. Generate answers with provenance from any run file (answers + metrics in data/runs/)
 python3 answer_generation.py data/runs/qasper_test_full.jsonl
 python3 answer_generation.py data/runs/qasper_test_dense.jsonl
+python3 answer_generation.py data/runs/qasper_test_full.jsonl --score-only   # rescore saved answers, no generation
 
 # Optional: inspect the query rewrites (data/runs/<name>_[llm_]rewritten_queries.jsonl)
 python3 query_rewriting.py qasper                 # rules
@@ -256,9 +257,12 @@ Findings:
 
 Outputs for a run file `data/runs/<run>.jsonl`:
 
+Scoring runs after generation. `--score-only` (or `score_answers()` in Python) rescores saved answers without generating them again.
+
 - `<run>_answers.jsonl`: one line per question with `answer`, `citations` (passage numbers), `provenance`, `passages` (the chunk IDs given to the model), `raw_output` and `generation_latency_ms`, plus `scores` for QASPER.
 - `<run>_answers_metrics.json` (QASPER only). Each question is scored against every annotator and the best value is kept:
   - **Answer F1:** token F1 from `evaluation.py` against the annotator's answer (extractive spans joined by ", ", the free-form answer, "Yes"/"No", or "Unanswerable"), overall and by answer type.
+  - **Answer BERTScore:** semantic F1 from `evaluation.py`, overall and by answer type. Token F1 credits only exact word matches, so a correct paraphrase scores low. BERTScore matches words by their contextual embeddings (`roberta-large`, rescaled so that unrelated text scores about 0 and identical text 1). It is used against extractive and abstractive answers only. Embeddings place "Yes" close to "No" (BERTScore 0.70), so yes/no and "Unanswerable" answers keep their token F1, which is an exact match.
   - **Cited evidence Precision/Recall/F1:** the paragraphs in the cited chunks compared with the gold evidence paragraphs.
   - **Citation rate:** share of answers other than "Unanswerable" that cite at least one passage.
   - **Latency:** generation, and end to end (the run file's latency, which covers rewriting, retrieval and reranking, plus generation), as mean, median and P95.
@@ -269,18 +273,27 @@ SciFact run files also work, but SciFact has no reference answers, so only the a
 
 All 1,451 test questions, answered from each run's top 5 chunks with `Qwen/Qwen2.5-3B-Instruct`:
 
-| Retrieval | Answer F1 | Extractive | Abstractive | Yes/No | Unanswerable | Cited evidence P / R / F1 | Citation rate | Generation, median / P95 | End to end, median / P95 |
-|---|---|---|---|---|---|---|---|---|---|
-| Dense (baseline) | 0.433 | 0.400 | 0.191 | 0.735 | **0.691** | 0.311 / 0.468 / 0.344 | 99.1% | 0.65 / 1.20 s | **0.65 / 1.20 s** |
-| `hybrid_rerank` | **0.452** | 0.445 | 0.208 | **0.751** | 0.632 | **0.339 / 0.527 / 0.378** | **99.6%** | 0.67 / 1.25 s | 0.72 / 1.29 s |
-| `full` | **0.452** | **0.446** | **0.210** | 0.750 | 0.627 | 0.338 / 0.526 / 0.378 | **99.6%** | 0.68 / 1.26 s | 1.46 / 2.34 s |
+| Retrieval | Answer F1 | BERTScore | Cited evidence P / R / F1 | Citation rate | Generation, median / P95 | End to end, median / P95 |
+|---|---|---|---|---|---|---|
+| Dense (baseline) | 0.433 | 0.422 | 0.311 / 0.468 / 0.344 | 99.1% | 0.65 / 1.20 s | **0.65 / 1.20 s** |
+| `hybrid_rerank` | **0.452** | **0.441** | **0.339 / 0.527 / 0.378** | **99.6%** | 0.67 / 1.25 s | 0.72 / 1.29 s |
+| `full` | **0.452** | **0.441** | 0.338 / 0.526 / 0.378 | **99.6%** | 0.68 / 1.26 s | 1.46 / 2.34 s |
+
+By answer type (answer F1 / BERTScore):
+
+| Retrieval | Extractive | Abstractive | Yes/No | Unanswerable |
+|---|---|---|---|---|
+| Dense (baseline) | 0.400 / 0.369 | 0.191 / 0.210 | 0.735 / 0.739 | **0.691 / 0.695** |
+| `hybrid_rerank` | 0.445 / **0.414** | 0.208 / 0.229 | **0.751 / 0.753** | 0.632 / 0.638 |
+| `full` | **0.446** / **0.414** | **0.210 / 0.230** | 0.750 / 0.752 | 0.627 / 0.633 |
 
 - Answer types are those of the best-matching annotator. For the dense run there are 752 extractive, 331 abstractive, 219 yes/no and 149 unanswerable; the pipeline runs have 748, 349, 220–221 and 133–134. Cited evidence is scored on the 1,309 questions with body-text evidence.
-- **Better retrieval gives better answers.** Answer F1 rises from 0.433 to 0.452, extractive F1 from 0.400 to 0.446, and cited-evidence F1 from 0.344 to 0.378: the passages the model cites match the gold evidence more often. Unanswerable questions score lower (0.691 → 0.63), because more relevant-looking passages lead the model to answer questions the annotators marked as unanswerable.
+- **Better retrieval gives better answers.** Answer F1 rises from 0.433 to 0.452 and BERTScore from 0.422 to 0.441, extractive F1 from 0.400 to 0.446, and cited-evidence F1 from 0.344 to 0.378: the passages the model cites match the gold evidence more often. Unanswerable questions score lower (0.691 → 0.63), because more relevant-looking passages lead the model to answer questions the annotators marked as unanswerable.
 - `full` and `hybrid_rerank` give the same answer quality on QASPER, as their retrieval is nearly identical (see above), but `full` takes twice as long end to end.
 - All configurations meet the latency targets (mean and median under 4 s, P95 under 8 s). The full pipeline has a median of 1.46 s and a P95 of 2.34 s, measured on an Apple M5 Pro (MPS).
 - Published reference points: the QASPER paper's LED-base baseline reaches 33.6 answer F1 when it reads the full paper, and human agreement is 60.9.
-- Abstractive answers score lowest. Token F1 penalizes paraphrases that a human would accept, which is why the semantic metric (BERTScore) is planned.
+- **Abstractive answers score lowest under both metrics.** BERTScore raises them only from 0.19 to 0.21 over token F1, so their low score comes mostly from incomplete or wrong answers, not from paraphrasing. On extractive answers, BERTScore is slightly below token F1, because the rescaled BERTScore gives partial word overlap less credit.
+- BERTScore and token F1 are on different scales, so compare each across systems rather than with each other.
 
 From Python, with the chunks from any retriever or the reranker:
 

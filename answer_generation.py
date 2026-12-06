@@ -5,8 +5,9 @@ and answers the question using only those passages, citing them as [1], [2].
 Each citation is mapped back to its chunk, document, section and paragraph IDs,
 so every answer carries its provenance.
 
-Usage: python3 answer_generation.py <run file> [--top-k 5] [--model ...] [--limit N]
+Usage: python3 answer_generation.py <run file> [--top-k 5] [--model ...] [--limit N] [--score-only]
 Example: python3 answer_generation.py data/runs/qasper_test_dense.jsonl --limit 50
+         python3 answer_generation.py data/runs/qasper_test_dense.jsonl --score-only   # rescore saved answers
 
 Input: a run file with ranked chunks per question, such as the output of
 baselines.py or pipeline.py (``results``) or rrf_fusion.py (``fused_results``). Chunk text is
@@ -20,6 +21,10 @@ QASPER metrics (each question is scored against every annotator; the best value 
     - answer F1: token-level F1 (evaluation.py) against the annotator's answer:
       extractive spans joined by ", ", the free-form answer, "Yes"/"No", or
       "Unanswerable". Also reported by the answer type of the best-matching annotator.
+    - answer BERTScore: semantic F1 (evaluation.py) against extractive and
+      abstractive answers, so correct paraphrases get credit. Embeddings place
+      "Yes" close to "No", so yes/no and "Unanswerable" answers keep their token
+      F1 (an exact match). Also reported by answer type.
     - cited evidence Precision/Recall/F1: paragraphs in the cited chunks compared
       with the gold evidence paragraphs. Only questions with body-text evidence.
     - citation rate: share of non-"Unanswerable" answers with at least one valid citation.
@@ -39,7 +44,7 @@ from typing import Any
 import numpy as np
 
 from baselines import f1_score, latency_stats, read_jsonl
-from evaluation import calculate_answer_f1
+from evaluation import calculate_answer_bertscore, calculate_answer_f1
 from llm import DEFAULT_MODEL, ChatModel
 from retrievers import load_chunks
 
@@ -166,18 +171,29 @@ def reference_answer(answer: dict[str, Any]) -> str:
     return answer["free_form_answer"]
 
 
-def qasper_answer_scores(generated: GeneratedAnswer, annotations: list[dict[str, Any]]) -> dict[str, Any]:
-    """Answer F1 and cited-evidence scores for one question, best over annotators."""
-    best_f1, best_type = -1.0, None
-    for annotation in annotations:
-        f1 = calculate_answer_f1(generated.answer, reference_answer(annotation))["f1"]
+# Answer types whose reference is free text; BERTScore is used only for these.
+FREE_TEXT_TYPES = ("extractive", "abstractive")
+
+
+def qasper_answer_scores(answer: str, provenance: list[dict[str, Any]], annotations: list[dict[str, Any]],
+                         bertscores: list[float]) -> dict[str, Any]:
+    """Answer F1, BERTScore and cited-evidence scores for one question, best over annotators.
+
+    ``bertscores[i]`` is the BERTScore F1 against annotation ``i`` (ignored for
+    yes/no and unanswerable references).
+    """
+    best_f1, best_type, best_bertscore = -1.0, None, -1.0
+    for annotation, bertscore in zip(annotations, bertscores):
+        f1 = calculate_answer_f1(answer, reference_answer(annotation))["f1"]
         if f1 > best_f1:
             best_f1, best_type = f1, annotation["answer_type"]
-    scores: dict[str, Any] = {"answer_f1": best_f1, "answer_type": best_type}
+        semantic = bertscore if annotation["answer_type"] in FREE_TEXT_TYPES else f1
+        best_bertscore = max(best_bertscore, semantic)
+    scores: dict[str, Any] = {"answer_f1": best_f1, "answer_bertscore": best_bertscore, "answer_type": best_type}
 
     gold = [set(a["evidence_paragraph_ids"]) for a in annotations if a["evidence_paragraph_ids"]]
     if gold:
-        cited = {pid for source in generated.provenance for pid in source["paragraph_ids"]}
+        cited = {pid for source in provenance for pid in source["paragraph_ids"]}
         evidence: dict[str, float] = defaultdict(float)
         for paragraphs in gold:
             recall = len(paragraphs & cited) / len(paragraphs)
@@ -212,11 +228,16 @@ def summarize(scores: list[dict[str, Any]], generation_ms: list[float], end_to_e
               answered_with_citation: int, answered: int) -> dict[str, Any]:
     summary: dict[str, Any] = {"num_questions": len(scores)}
     summary["answer_f1"] = round(float(np.mean([s["answer_f1"] for s in scores])), 4)
-    by_type: dict[str, list[float]] = defaultdict(list)
+    summary["answer_bertscore"] = round(float(np.mean([s["answer_bertscore"] for s in scores])), 4)
+    by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for s in scores:
-        by_type[s["answer_type"]].append(s["answer_f1"])
+        by_type[s["answer_type"]].append(s)
     summary["answer_f1_by_type"] = {
-        answer_type: {"f1": round(float(np.mean(values)), 4), "count": len(values)}
+        answer_type: {
+            "f1": round(float(np.mean([s["answer_f1"] for s in values])), 4),
+            "bertscore": round(float(np.mean([s["answer_bertscore"] for s in values])), 4),
+            "count": len(values),
+        }
         for answer_type, values in sorted(by_type.items())
     }
     with_evidence = [s for s in scores if "cited_evidence_f1" in s]
@@ -246,35 +267,17 @@ def run_generation(
     name = collection_name(run_path)
     index_dir = Path(index_dir) if index_dir else data_dir / "indexes" / name
     chunks_by_id = {chunk["chunk_id"]: chunk for chunk in load_chunks(index_dir / "chunks.jsonl")}
-
     records = run_records(run_path)[:limit]
-    qas_path = data_dir / f"{name}_qas.jsonl"
-    annotations = (
-        {qa["question_id"]: qa["answers"] for qa in read_jsonl(qas_path)}
-        if name.startswith("qasper") else {}
-    )
 
     generator = generator or AnswerGenerator(model_name, device=device)
     print(f"Generating answers for {len(records)} questions from {run_path} "
           f"(top {top_k} chunks, {generator.model_name} on {generator.device})")
 
     answers_path = run_path.with_name(f"{run_path.stem}_answers.jsonl")
-    scores: list[dict[str, Any]] = []
-    generation_ms: list[float] = []
-    end_to_end_ms: list[float] = []
-    answered = answered_with_citation = 0
-
     with answers_path.open("w", encoding="utf-8") as answers_file:
         for index, record in enumerate(records, start=1):
             chunks = [chunks_by_id[chunk_id] for chunk_id in record["chunk_ids"][:top_k]]
             generated = generator.generate(record["query"], chunks)
-            generation_ms.append(generated.latency_ms)
-            if record["retrieval_latency_ms"] is not None:
-                end_to_end_ms.append(record["retrieval_latency_ms"] + generated.latency_ms)
-            if generated.answer != UNANSWERABLE:
-                answered += 1
-                answered_with_citation += bool(generated.citations)
-
             line: dict[str, Any] = {
                 "query_id": record["query_id"],
                 "query": record["query"],
@@ -285,29 +288,81 @@ def run_generation(
                 "raw_output": generated.raw_output,
                 "generation_latency_ms": round(generated.latency_ms, 1),
             }
-            if record["query_id"] in annotations:
-                question_scores = qasper_answer_scores(generated, annotations[record["query_id"]])
-                scores.append(question_scores)
-                line["scores"] = question_scores
             answers_file.write(json.dumps(line) + "\n")
             if index % 25 == 0:
                 print(f"  {index}/{len(records)} answered")
+    print(f"Answers saved to {answers_path}")
+    return score_answers(run_path, data_dir, model_name=generator.model_name, top_k=top_k)
 
+
+def score_answers(
+    run_path: str | Path,
+    data_dir: str | Path = "data",
+    model_name: str | None = None,
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """Score the saved answers for a run file; writes per-question scores and, for QASPER, the metrics file.
+
+    Runs after generation, and on its own (--score-only) to rescore saved answers
+    without generating them again.
+    """
+    run_path, data_dir = Path(run_path), Path(data_dir)
+    name = collection_name(run_path)
+    answers_path = run_path.with_name(f"{run_path.stem}_answers.jsonl")
+    lines = read_jsonl(answers_path)
+    retrieval_ms = {record["query_id"]: record["retrieval_latency_ms"] for record in run_records(run_path)}
+    annotations = (
+        {qa["question_id"]: qa["answers"] for qa in read_jsonl(data_dir / f"{name}_qas.jsonl")}
+        if name.startswith("qasper") else {}
+    )
+
+    generation_ms = [line["generation_latency_ms"] for line in lines]
+    end_to_end_ms = [
+        retrieval_ms[line["query_id"]] + line["generation_latency_ms"]
+        for line in lines if retrieval_ms.get(line["query_id"]) is not None
+    ]
+    answered = [line for line in lines if line["answer"] != UNANSWERABLE]
     report: dict[str, Any] = {
         "run_file": str(run_path),
         "answers_file": str(answers_path),
-        "model": generator.model_name,
-        "top_k": top_k,
+        "model": model_name,
+        "top_k": top_k or (len(lines[0]["passages"]) if lines else None),
     }
-    if scores:
-        report.update(summarize(scores, generation_ms, end_to_end_ms, answered_with_citation, answered))
-        metrics_path = run_path.with_name(f"{run_path.stem}_answers_metrics.json")
-        metrics_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"Metrics saved to {metrics_path}")
-    else:
-        report["num_questions"] = len(records)
+
+    scored = [line for line in lines if line["query_id"] in annotations]
+    if not scored:
+        report["num_questions"] = len(lines)
         report["generation_latency"] = latency_stats(generation_ms)
-    print(f"Answers saved to {answers_path}")
+        return report
+
+    # BERTScore for every (answer, annotator) pair in one batch.
+    pairs = [(line, annotation) for line in scored for annotation in annotations[line["query_id"]]]
+    print(f"Scoring {len(scored)} answers (BERTScore over {len(pairs)} answer-annotator pairs)")
+    bertscores = iter(
+        result["f1"] for result in calculate_answer_bertscore(
+            [line["answer"] for line, _ in pairs], [reference_answer(annotation) for _, annotation in pairs]
+        )
+    )
+    scores = []
+    for line in scored:
+        question_annotations = annotations[line["query_id"]]
+        line["scores"] = qasper_answer_scores(
+            line["answer"], line["provenance"], question_annotations,
+            [next(bertscores) for _ in question_annotations],
+        )
+        scores.append(line["scores"])
+    with answers_path.open("w", encoding="utf-8") as answers_file:
+        for line in lines:
+            answers_file.write(json.dumps(line) + "\n")
+
+    report.update(summarize(
+        scores, generation_ms, end_to_end_ms, sum(bool(line["citations"]) for line in answered), len(answered)
+    ))
+    metrics_path = run_path.with_name(f"{run_path.stem}_answers_metrics.json")
+    if model_name is None and metrics_path.is_file():
+        report["model"] = json.loads(metrics_path.read_text(encoding="utf-8")).get("model")
+    metrics_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Metrics saved to {metrics_path}")
     return report
 
 
@@ -320,8 +375,12 @@ def main() -> None:
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--index-dir", help="Default: data/indexes/<name from the run file>")
     parser.add_argument("--device", choices=["cuda", "mps", "cpu"], help="Default: cuda, then mps, then cpu")
+    parser.add_argument("--score-only", action="store_true", help="Rescore the saved answers without generating")
     args = parser.parse_args()
-    report = run_generation(args.run_file, args.top_k, args.model, args.limit, args.data_dir, args.index_dir, args.device)
+    if args.score_only:
+        report = score_answers(args.run_file, args.data_dir)
+    else:
+        report = run_generation(args.run_file, args.top_k, args.model, args.limit, args.data_dir, args.index_dir, args.device)
     print(json.dumps({k: v for k, v in report.items() if k not in ("run_file", "answers_file")}, indent=2))
 
 
