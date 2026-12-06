@@ -172,6 +172,19 @@ Outputs for a run file `data/runs/<run>.jsonl`:
 
 SciFact run files also work, but SciFact has no reference answers, so only the answers and latency are saved.
 
+### Answer generation results (QASPER test)
+
+All 1,451 test questions, answered from the dense baseline's top 5 chunks with `Qwen/Qwen2.5-3B-Instruct`:
+
+| Answer F1 | Extractive | Abstractive | Yes/No | Unanswerable | Cited evidence P / R / F1 | Citation rate | Generation latency, median / P95 | End to end, median / P95 |
+|---|---|---|---|---|---|---|---|---|
+| 0.433 | 0.400 (752) | 0.191 (331) | 0.735 (219) | 0.691 (149) | 0.311 / 0.468 / 0.344 | 99.1% | 0.65 / 1.20 s | 0.65 / 1.20 s |
+
+- Answer types are those of the best-matching annotator; the question counts are in parentheses. Cited evidence is scored on the 1,309 questions with body-text evidence.
+- Published reference points: the QASPER paper's LED-base baseline reaches 33.6 answer F1 when it reads the full paper, and human agreement is 60.9.
+- Abstractive answers score lowest. Token F1 penalizes paraphrases that a human would accept, which is why the semantic metric (BERTScore) is planned.
+- End-to-end latency covers retrieval and generation only, without query rewriting or reranking. It was measured on an Apple M5 Pro (MPS).
+
 From Python, with the chunks from any retriever or the reranker:
 
 ```python
