@@ -15,7 +15,7 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 | 5 | Hybrid fusion (RRF) | Complete | `rrf_fusion.py` |
 | 6 | Query rewriting | Complete | `query_rewriting.py` |
 | 7 | Cross-encoder reranking | Not in repo yet | |
-| 8 | Answer generation with provenance | Not in repo yet | |
+| 8 | Answer generation with provenance | Complete | `answer_generation.py` |
 
 ### Baseline results (test splits)
 
@@ -86,6 +86,7 @@ The scripts also run from the command line in `.venv` without the notebook; see 
 5. Build the BM25 and dense indexes in `data/indexes/` and run a sample search with each.
 6. Run the BM25 and dense baselines over every test question and print their metrics.
 7. Rewrite the sample question and search the fused rewrites with BM25.
+8. Answer the sample question from its reranked chunks, then generate and score answers for the dense run (first 50 questions by default; set `ANSWER_LIMIT = None` for all).
 
 ## Pipeline
 
@@ -107,6 +108,9 @@ python3 baselines.py qasper               # or: python3 baselines.py scifact
 
 # 5. Rewrite questions into retrieval queries (data/runs/<name>_rewritten_queries.jsonl)
 python3 query_rewriting.py qasper         # or: python3 query_rewriting.py scifact
+
+# 6. Generate answers with provenance from any run file (answers + metrics in data/runs/)
+python3 answer_generation.py data/runs/qasper_test_dense.jsonl --limit 50
 ```
 
 Each baseline writes `data/runs/<name>_<method>.jsonl`: one line per question with its ranked chunks (`rank`, `chunk_id`, `doc_id`, `score`, `paragraph_ids`) and retrieval latency. Fusion, reranking and evaluation can read these files directly. Metrics for all methods go to `data/runs/<name>_baselines.json`.
@@ -139,6 +143,36 @@ bm25 = BM25Retriever("data/indexes/qasper_test")
 results = search_rewritten(bm25, "What dataset do they use?", k=5, doc_ids=["1911.10742"])
 ```
 
+## Answer generation
+
+[`answer_generation.py`](./answer_generation.py) answers each question from its top-k retrieved chunks (default 5) and records where the answer came from.
+
+- **Prompt:** the paper title and the chunks as numbered passages `[1]`…`[k]`, each with its section name. The model must answer only from the passages, keep the answer short, answer Yes or No for yes/no questions, answer `Unanswerable` when no passage answers the question, and list the passages it used on a `Citations:` line.
+- **Provenance:** each cited passage is mapped back to its `chunk_id`, `doc_id`, `section_name` and `paragraph_ids`.
+- **Model:** `Qwen/Qwen2.5-3B-Instruct` by default. It is open (no Hugging Face login) and fits a Colab T4 GPU or a laptop. Any Hugging Face chat model works with `--model`, for example `meta-llama/Llama-3.1-8B-Instruct`, which requires accepting its license on Hugging Face and about 16 GB of GPU memory. Decoding is greedy, so runs are reproducible. Runs on CUDA, then Apple MPS, then CPU, whichever is available.
+- **Input:** any run file with ranked chunks per question: the baselines' `results` or `rrf_fusion.py`'s `fused_results`. Chunk text is read from the matching index in `data/indexes/`.
+
+Outputs for a run file `data/runs/<run>.jsonl`:
+
+- `<run>_answers.jsonl`: one line per question with `answer`, `citations` (passage numbers), `provenance`, `passages` (the chunk IDs given to the model), `raw_output` and `generation_latency_ms`, plus `scores` for QASPER.
+- `<run>_answers_metrics.json` (QASPER only). Each question is scored against every annotator and the best value is kept:
+  - **Answer F1:** token F1 from `evaluation.py` against the annotator's answer (extractive spans joined by ", ", the free-form answer, "Yes"/"No", or "Unanswerable"), overall and by answer type.
+  - **Cited evidence Precision/Recall/F1:** the paragraphs in the cited chunks compared with the gold evidence paragraphs.
+  - **Citation rate:** share of answers other than "Unanswerable" that cite at least one passage.
+  - **Latency:** generation, and end to end (the run file's retrieval latency plus generation), as mean, median and P95.
+
+SciFact run files also work, but SciFact has no reference answers, so only the answers and latency are saved.
+
+From Python, with the chunks from any retriever or the reranker:
+
+```python
+from answer_generation import AnswerGenerator
+generator = AnswerGenerator()                      # or AnswerGenerator("meta-llama/Llama-3.1-8B-Instruct")
+results = dense.search("What dataset do they use?", k=5, doc_ids=["1911.10742"])
+generated = generator.generate("What dataset do they use?", [result.chunk for result in results])
+generated.answer, generated.provenance
+```
+
 ## Data formats
 
 | File | One line per | Key fields |
@@ -148,6 +182,7 @@ results = search_rewritten(bm25, "What dataset do they use?", k=5, doc_ids=["191
 | `beir_*_queries.jsonl` / `beir_*_qrels.jsonl` | query / judgement | `query_id`, `text` / `query_id`, `doc_id`, `score` |
 | `data/chunks/*_chunks.jsonl` | chunk | `chunk_id`, `doc_id`, `section_name`, `chunk_text`, `token_count`, `paragraph_ids` |
 | `data/runs/*_rewritten_queries.jsonl` | question | `query_id`, `query`, `rewrites` (original first) |
+| `data/runs/*_answers.jsonl` | question | `query_id`, `query`, `answer`, `citations`, `provenance[{passage, chunk_id, doc_id, section_name, paragraph_ids}]`, `passages`, `scores` |
 
 Paragraph IDs (`<doc_id>::s<section>::p<paragraph>`, 1-based, abstract = `s001`) link QASPER gold evidence to chunks.
 
