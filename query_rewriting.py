@@ -2,24 +2,33 @@
 
 Scientific questions are conversational ("What dataset do they use?"). BM25 and
 dense search both do better with a short content query, and compound questions
-are easier to hit when each clause is searched on its own. This module builds
-those queries offline (no extra model or API) and, when a retriever is passed
-in, searches each rewrite and fuses the rankings with reciprocal rank fusion.
+are easier to hit when each clause is searched on its own. Two rewriters:
 
-Statements, such as SciFact claims, are left unchanged.
+- rules (``rewrite_query``): offline, no model. A keyword form of the question
+  and, for compound questions, each clause. Statements, such as SciFact
+  claims, are left unchanged.
+- llm (``LLMQueryRewriter``): the chat LLM (llm.py) writes m alternative search
+  queries (default 3) using terms likely to appear in the paper. Claims are
+  rewritten too.
+
+Both return the original text first. When a retriever is passed in,
+``search_rewritten`` searches each rewrite and fuses the rankings with
+reciprocal rank fusion; pipeline.py does the same with BM25 and dense together.
 
 Usage:
     python3 query_rewriting.py qasper
-    python3 query_rewriting.py scifact --split test
+    python3 query_rewriting.py scifact --split test --method llm
 
 Output in data/runs/:
-    <name>_rewritten_queries.jsonl    one line per question: original text and rewrites
+    <name>_rewritten_queries.jsonl       (rules) one line per question: original text and rewrites
+    <name>_llm_rewritten_queries.jsonl   (llm)   the same, plus latency_ms
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -113,6 +122,63 @@ def rewrite_query(text: str) -> list[str]:
     return unique
 
 
+LLM_REWRITES = 3
+
+_LLM_QUESTION_PROMPT = (
+    "You write search queries for finding the passages of a scientific paper that answer a question. "
+    "Write {m} different search queries for the question below. Use the technical terms and phrasing "
+    "that are likely to appear in the paper, and expand abbreviations where helpful. "
+    "Write one query per line, with no numbering and no other text."
+)
+_LLM_CLAIM_PROMPT = (
+    "You write search queries for finding scientific abstracts that support or refute a claim. "
+    "Write {m} different search queries for the claim below. Use the technical terms and phrasing "
+    "that are likely to appear in the abstracts, and expand abbreviations where helpful. "
+    "Write one query per line, with no numbering and no other text."
+)
+_LIST_MARKER = re.compile(r"^(?:\s*(?:\d+[.):]|[-*\u2022]|(?:search\s+)?query\s*\d*\s*:))+\s*", re.IGNORECASE)
+
+
+def parse_llm_queries(text: str, original: str, m: int) -> list[str]:
+    """Up to ``m`` queries from the model's reply: one per line, list markers and quotes removed."""
+    seen = {original.rstrip("?").strip().lower()}
+    queries: list[str] = []
+    for line in text.splitlines():
+        query = _normalize(_LIST_MARKER.sub("", line)).strip("\"'`")
+        key = query.rstrip("?").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        queries.append(query)
+    return queries[:m]
+
+
+class LLMQueryRewriter:
+    """Rewrites a question or claim into the original plus ``m`` LLM-written queries.
+
+    Pass ``chat_model`` to share one loaded model with answer generation.
+    """
+
+    def __init__(self, chat_model=None, m: int = LLM_REWRITES, model_name: str | None = None,
+                 device: str | None = None) -> None:
+        from llm import DEFAULT_MODEL, ChatModel
+
+        self.chat_model = chat_model or ChatModel(model_name or DEFAULT_MODEL, device=device)
+        self.m = m
+
+    def __call__(self, text: str) -> list[str]:
+        original = _normalize(text)
+        if not original:
+            return []
+        prompt = _LLM_QUESTION_PROMPT if is_question(original) else _LLM_CLAIM_PROMPT
+        messages = [
+            {"role": "system", "content": prompt.format(m=self.m)},
+            {"role": "user", "content": original},
+        ]
+        reply = self.chat_model.complete(messages, max_new_tokens=24 * self.m)
+        return [original] + parse_llm_queries(reply, original, self.m)
+
+
 def search_rewritten(
     retriever,
     text: str,
@@ -177,23 +243,32 @@ def write_rewrites(
     dataset: str,
     split: str = "test",
     data_dir: str | Path = "data",
+    method: str = "rules",
+    rewriter: LLMQueryRewriter | None = None,
 ) -> Path:
-    """Rewrite every question and write ``data/runs/<name>_rewritten_queries.jsonl``."""
+    """Rewrite every question and write ``data/runs/<name>_[llm_]rewritten_queries.jsonl``."""
     data_dir = Path(data_dir)
     name = f"qasper_{split}" if dataset == "qasper" else f"beir_{dataset}_{split}"
     questions = load_questions(dataset, split, data_dir)
     runs_dir = data_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
-    output_path = runs_dir / f"{name}_rewritten_queries.jsonl"
+    prefix = "llm_" if method == "llm" else ""
+    output_path = runs_dir / f"{name}_{prefix}rewritten_queries.jsonl"
+    if method == "llm":
+        rewriter = rewriter or LLMQueryRewriter()
 
     with output_path.open("w", encoding="utf-8") as output_file:
         for question in questions:
-            rewrites = rewrite_query(question["text"])
-            output_file.write(json.dumps({
+            start = time.perf_counter()
+            rewrites = rewriter(question["text"]) if method == "llm" else rewrite_query(question["text"])
+            line = {
                 "query_id": question["query_id"],
                 "query": question["text"],
                 "rewrites": rewrites,
-            }) + "\n")
+            }
+            if method == "llm":
+                line["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
+            output_file.write(json.dumps(line) + "\n")
 
     print(f"Wrote {len(questions)} rewritten queries to {output_path}")
     return output_path
@@ -204,8 +279,9 @@ def main() -> None:
     parser.add_argument("dataset", choices=["qasper", "scifact"])
     parser.add_argument("--split", default="test")
     parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--method", choices=["rules", "llm"], default="rules")
     args = parser.parse_args()
-    write_rewrites(args.dataset, args.split, args.data_dir)
+    write_rewrites(args.dataset, args.split, args.data_dir, args.method)
 
 
 if __name__ == "__main__":

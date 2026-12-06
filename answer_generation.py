@@ -9,7 +9,7 @@ Usage: python3 answer_generation.py <run file> [--top-k 5] [--model ...] [--limi
 Example: python3 answer_generation.py data/runs/qasper_test_dense.jsonl --limit 50
 
 Input: a run file with ranked chunks per question, such as the output of
-baselines.py (``results``) or rrf_fusion.py (``fused_results``). Chunk text is
+baselines.py or pipeline.py (``results``) or rrf_fusion.py (``fused_results``). Chunk text is
 read from the matching index, data/indexes/<qasper_<split> | beir_<name>_<split>>/.
 
 Outputs in data/runs/:
@@ -40,12 +40,10 @@ import numpy as np
 
 from baselines import f1_score, latency_stats, read_jsonl
 from evaluation import calculate_answer_f1
+from llm import DEFAULT_MODEL, ChatModel
 from retrievers import load_chunks
 
 
-# Open weights (no Hugging Face login needed) and small enough for a Colab T4 or a laptop.
-# Any chat model works through --model, e.g. meta-llama/Llama-3.1-8B-Instruct (gated, ~16 GB in fp16).
-DEFAULT_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 DEFAULT_TOP_K = 5
 MAX_NEW_TOKENS = 128
 UNANSWERABLE = "Unanswerable"
@@ -125,51 +123,23 @@ def provenance_for(citations: list[int], chunks: list[dict[str, Any]]) -> list[d
     ]
 
 
-def default_device() -> str:
-    import torch
-
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
 class AnswerGenerator:
-    """Wraps a Hugging Face chat model. Decoding is greedy so runs are reproducible."""
+    """Answers questions from chunks with a chat model (see llm.py).
+
+    Pass ``chat_model`` to share one loaded model with the query rewriter.
+    """
 
     def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None,
-                 max_new_tokens: int = MAX_NEW_TOKENS) -> None:
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        self.model_name = model_name
-        self.device = device or default_device()
+                 max_new_tokens: int = MAX_NEW_TOKENS, chat_model: ChatModel | None = None) -> None:
+        self.chat_model = chat_model or ChatModel(model_name, device=device)
+        self.model_name = self.chat_model.model_name
+        self.device = self.chat_model.device
         self.max_new_tokens = max_new_tokens
-        dtype = torch.float32 if self.device == "cpu" else torch.float16
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(self.device)
-        self.model.eval()
 
     def generate(self, question: str, chunks: list[dict[str, Any]]) -> GeneratedAnswer:
         """Answer ``question`` from ``chunks`` (chunk records, best first)."""
-        import torch
-
         start = time.perf_counter()
-        inputs = self.tokenizer.apply_chat_template(
-            build_messages(question, chunks),
-            add_generation_prompt=True,
-            return_tensors="pt",
-            return_dict=True,
-        ).to(self.device)
-        with torch.no_grad():
-            output = self.model.generate(
-                **inputs,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
-            )
-        raw = self.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        raw = self.chat_model.complete(build_messages(question, chunks), self.max_new_tokens)
         latency_ms = (time.perf_counter() - start) * 1000
 
         answer, citations = parse_citations(raw, len(chunks))
