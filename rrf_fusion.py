@@ -14,10 +14,11 @@ Usage:
 from __future__ import annotations
 
 import json
-from collections import defaultdict
 from typing import List, Dict
 import argparse
 from pathlib import Path
+
+from hybrid_retrieval import reciprocal_rank_fusion
 
 SMOOTHING_FACTOR = 60
 TOP_K = 20
@@ -28,17 +29,13 @@ def compute_rrf(
         top_k: int,
         smoothing_factor: int
 ) -> List[str]:
-    """Computes Reciprocal Rank Fusion for a single query's retrieved chunks."""
-    rrf_scores = defaultdict(float)
-    
-    for rank, chunk_id in enumerate(bm25_chunks, start = 1):
-        rrf_scores[chunk_id] += 1.0 / (smoothing_factor + rank)
-        
-    for rank, chunk_id in enumerate(dense_chunks, start = 1):
-        rrf_scores[chunk_id] += 1.0 / (smoothing_factor + rank)
-        
-    sorted_chunks = sorted(rrf_scores.items(), key = lambda x: x[1], reverse = True)
-    return [chunk_id for chunk_id, score in sorted_chunks[:top_k]]
+    """Computes Reciprocal Rank Fusion for a single query's retrieved chunks (hybrid_retrieval.py)."""
+    fused = reciprocal_rank_fusion(
+        {"bm25": bm25_chunks, "dense": dense_chunks},
+        rank_constant = smoothing_factor,
+        top_k = top_k,
+    )
+    return [candidate.chunk_id for candidate in fused]
 
 def load_results(jsonl_file: str) -> Dict[str, List[str]]:
     """Loads retrieval results JSONL file mapping query_id -> ordered list of chunk_ids."""

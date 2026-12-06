@@ -5,3 +5,4 @@ rank_bm25
 numpy
 requests
 ipykernel
+bert-score

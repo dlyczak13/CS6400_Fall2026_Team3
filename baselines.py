@@ -15,12 +15,19 @@ Outputs in data/runs/:
     <dataset>_<split>_baselines.json     metrics for each method
 
 Metrics:
-    qasper:  evidence Recall@k within the question's paper. For each question,
-             the share of gold evidence paragraphs found in the top-k chunks,
-             using the annotator whose evidence is best covered. Questions with
-             no body-text evidence (unanswerable, or captions only) are skipped.
-    scifact: nDCG@10 and Recall@100 over documents. Chunks are mapped to their
-             document, which takes the rank of its best chunk.
+    qasper:  scored within the question's paper. Each question is scored against
+             each annotator's evidence and the best value per metric is kept
+             (QASPER convention). Questions with no body-text evidence
+             (unanswerable, or captions only) are skipped.
+             - evidence Recall/Precision/F1@k: paragraph level. The predicted
+               evidence is every paragraph in the top-k chunks, compared with the
+               annotator's gold paragraphs (as in QASPER's evidence F1).
+             - MRR@10, nDCG@10: chunk level; a chunk is relevant if it contains a
+               gold paragraph. nDCG's ideal ranking puts all of the paper's
+               relevant chunks first.
+    scifact: Recall@5/10/100, Precision@5/10, MRR@10 and nDCG@10 over documents.
+             Chunks are mapped to their document, which takes the rank of its
+             best chunk.
     both:    retrieval latency per question (mean, median, P95), in ms.
 """
 from __future__ import annotations
@@ -38,7 +45,7 @@ import numpy as np
 from retrievers import BM25Retriever, DenseRetriever
 
 
-QASPER_RECALL_KS = (1, 3, 5, 10)
+QASPER_KS = (1, 3, 5, 10)
 QASPER_SEARCH_K = 20
 SCIFACT_DOC_K = 100
 # Long abstracts are split into several chunks, so fetch extra chunks to fill 100 documents.
@@ -80,13 +87,37 @@ def load_queries(dataset: str, split: str, data_dir: Path) -> list[dict[str, Any
     ]
 
 
-def evidence_recall(ranked_paragraph_ids: list[list[str]], gold: list[list[str]], k: int) -> float:
-    found = {pid for paragraph_ids in ranked_paragraph_ids[:k] for pid in paragraph_ids}
-    return max(len(set(evidence) & found) / len(set(evidence)) for evidence in gold)
+def reciprocal_rank(relevant: list[bool], k: int) -> float:
+    return next((1 / (rank + 1) for rank, is_relevant in enumerate(relevant[:k]) if is_relevant), 0.0)
 
-def evidence_precision(ranked_paragraph_ids: list[list[str]], gold: list[list[str]], k: int) -> float:
-    found = {pid for paragraph_ids in ranked_paragraph_ids[:k] for pid in paragraph_ids}
-    return max(len(set(evidence) & found) / k for evidence in gold)
+
+def binary_ndcg_at_k(relevant: list[bool], num_relevant: int, k: int) -> float:
+    dcg = sum(1 / math.log2(rank + 2) for rank, is_relevant in enumerate(relevant[:k]) if is_relevant)
+    idcg = sum(1 / math.log2(rank + 2) for rank in range(min(k, num_relevant)))
+    return dcg / idcg if idcg else 0.0
+
+
+def qasper_scores(
+    ranked_paragraph_ids: list[list[str]], gold: list[list[str]], paper_paragraph_ids: list[list[str]]
+) -> dict[str, float]:
+    """Score one question against each annotator's evidence; keep the best value per metric."""
+    best: dict[str, float] = defaultdict(float)
+    for evidence in map(set, gold):
+        relevant = [bool(evidence & set(paragraph_ids)) for paragraph_ids in ranked_paragraph_ids]
+        num_relevant = sum(bool(evidence & set(paragraph_ids)) for paragraph_ids in paper_paragraph_ids)
+        scores: dict[str, float] = {}
+        for k in QASPER_KS:
+            found = {pid for paragraph_ids in ranked_paragraph_ids[:k] for pid in paragraph_ids}
+            recall = len(evidence & found) / len(evidence)
+            precision = len(evidence & found) / len(found) if found else 0.0
+            scores[f"evidence_recall@{k}"] = recall
+            scores[f"evidence_precision@{k}"] = precision
+            scores[f"evidence_f1@{k}"] = f1_score(recall, precision)
+        scores["mrr@10"] = reciprocal_rank(relevant, 10)
+        scores["ndcg@10"] = binary_ndcg_at_k(relevant, num_relevant, 10)
+        for name, value in scores.items():
+            best[name] = max(best[name], value)
+    return best
 
 
 def ndcg_at_k(ranked_doc_ids: list[str], relevance: dict[str, int], k: int) -> float:
@@ -153,22 +184,18 @@ def run_method(dataset: str, retriever, queries: list[dict[str, Any]], run_path:
                     skipped += 1
                     continue
                 ranked = [result.chunk["paragraph_ids"] for result in results]
-                for k in QASPER_RECALL_KS:
-                    recall = evidence_recall(ranked, query["gold"], k)
-                    precision = evidence_recall(ranked, query["gold"], k)
-                    f1 = f1_score(recall, precision)
-                    scores[f"evidence_recall@{k}"].append(recall)
-                    scores[f"evidence_precision@{k}"].append(precision)
-                    scores[f"evidence_f1@{k}"].append(f1)
+                paper = [retriever.chunks[row]["paragraph_ids"] for row in retriever.candidate_rows(query["doc_ids"])]
+                for name, value in qasper_scores(ranked, query["gold"], paper).items():
+                    scores[name].append(value)
             else:
-                recall = recall_at_k(ranked_docs, query["gold"], 100)
-                precision = precision_at_k(ranked_docs, query["gold"], 100)
-                f1 = f1_score(recall, precision)
                 ranked_docs = list(dict.fromkeys(result.doc_id for result in results))[:SCIFACT_DOC_K]
+                relevant = [query["gold"].get(doc_id, 0) > 0 for doc_id in ranked_docs]
+                for k in (5, 10, 100):
+                    scores[f"recall@{k}"].append(recall_at_k(ranked_docs, query["gold"], k))
+                for k in (5, 10):
+                    scores[f"precision@{k}"].append(precision_at_k(ranked_docs, query["gold"], k))
+                scores["mrr@10"].append(reciprocal_rank(relevant, 10))
                 scores["ndcg@10"].append(ndcg_at_k(ranked_docs, query["gold"], 10))
-                scores["recall@100"].append(recall)
-                scores["precision@100"].append(precision)
-                scores["f1@100"].append(f1)
 
     summary: dict[str, Any] = {name: round(float(np.mean(values)), 4) for name, values in scores.items()}
     summary["num_queries"] = len(queries)
