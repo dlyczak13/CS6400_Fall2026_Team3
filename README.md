@@ -11,7 +11,7 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 | – | Structure-aware chunking | Complete | `structure_aware_chunking.py` |
 | 2 | BM25 baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
 | 3 | Dense retrieval (MiniLM) baseline | Complete | `build_indexes.py`, `retrievers.py`, `baselines.py` |
-| 4 | Evaluation framework | Partial: retrieval metrics and retrieval latency for the baselines are in `baselines.py`; answer F1 in `evaluation.py`; BERTScore and end-to-end latency are not in the repo yet | `baselines.py`, `evaluation.py` |
+| 4 | Evaluation framework | Partial: retrieval metrics (Recall/Precision/F1@k, MRR, nDCG) and retrieval latency in `baselines.py`; token-level answer F1 in `evaluation.py`; answer F1, cited-evidence F1 and end-to-end latency in `answer_generation.py`; BERTScore is not in the repo yet | `baselines.py`, `evaluation.py`, `answer_generation.py` |
 | 5 | Hybrid fusion (RRF) | Complete | `rrf_fusion.py` |
 | 6 | Query rewriting | Complete | `query_rewriting.py` |
 | 7 | Cross-encoder reranking | Not in repo yet | |
@@ -19,13 +19,22 @@ Agentic hybrid RAG over scientific papers (QASPER, BEIR SciFact). See `main.ipyn
 
 ### Baseline results (test splits)
 
-| Method | QASPER evidence Recall@1 | @5 | @10 | SciFact nDCG@10 | SciFact Recall@100 | Retrieval latency, median / P95 |
-|---|---|---|---|---|---|---|
-| BM25 | 0.211 | 0.583 | 0.774 | 0.641 | 0.867 | 0.3 / 0.3 ms (QASPER), 12 / 24 ms (SciFact) |
-| Dense (MiniLM) | 0.319 | 0.681 | 0.835 | 0.663 | 0.947 | 2.9 / 3.4 ms (QASPER), 3.7 / 5.2 ms (SciFact) |
+QASPER (1,309 scored questions, search limited to the question's paper):
 
-- QASPER: 1,451 test questions, 1,309 scored (the rest have no body-text evidence: unanswerable, or evidence only in figure/table captions). Search is limited to the question's paper. Evidence Recall@k is the share of gold evidence paragraphs found in the top-k chunks, using the annotator whose evidence is best covered.
-- SciFact: all 300 test queries over the 5,183-document corpus. Chunks are mapped to their document, which takes the rank of its best chunk. Published reference points: BM25 0.665 and MiniLM about 0.645 nDCG@10.
+| Method | Evidence Recall@1 | Recall@5 | Recall@10 | Precision@5 | F1@5 | MRR@10 | nDCG@10 | Latency, median / P95 |
+|---|---|---|---|---|---|---|---|---|
+| BM25 | 0.211 | 0.583 | 0.774 | 0.114 | 0.178 | 0.409 | 0.434 | 0.25 / 0.30 ms |
+| Dense (MiniLM) | 0.319 | 0.681 | 0.835 | 0.137 | 0.212 | 0.515 | 0.530 | 2.92 / 3.33 ms |
+
+SciFact (all 300 test queries, 5,183 documents):
+
+| Method | Recall@5 | Recall@10 | Recall@100 | Precision@5 | MRR@10 | nDCG@10 | Latency, median / P95 |
+|---|---|---|---|---|---|---|---|
+| BM25 | 0.717 | 0.757 | 0.867 | 0.155 | 0.611 | 0.641 | 11.4 / 22.5 ms |
+| Dense (MiniLM) | 0.736 | 0.823 | 0.947 | 0.161 | 0.615 | 0.663 | 3.6 / 4.6 ms |
+
+- QASPER: 1,451 test questions, 1,309 scored (the rest have no body-text evidence: unanswerable, or evidence only in figure/table captions, headings or equations). Each question is scored against each annotator's evidence and the best value is kept. Evidence Recall/Precision/F1 compare the paragraphs in the top-k chunks with the gold paragraphs. MRR and nDCG treat a chunk as relevant if it contains a gold paragraph. Full definitions are in the `baselines.py` docstring.
+- SciFact: chunks are mapped to their document, which takes the rank of its best chunk. Published reference points: BM25 0.665 and MiniLM about 0.645 nDCG@10.
 - Latency was measured on an Apple M5 Pro (dense queries encoded on MPS) and covers retrieval only, not query rewriting or generation.
 
 ## Chunking

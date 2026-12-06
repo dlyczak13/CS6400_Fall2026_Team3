@@ -29,9 +29,9 @@ def calculate_answer_f1(generated_answer: str, reference_answer: str) -> dict[st
     common_tokens = generated_tokens & reference_tokens
     matching_tokens = sum(common_tokens.values())
 
-    # Calculate precision and recall
-    precision = matching_tokens / len(generated_tokens)
-    recall = matching_tokens / len(reference_tokens)
+    # Calculate precision and recall over all tokens (len() of a Counter counts only distinct tokens)
+    precision = matching_tokens / len(norm_generated_answer)
+    recall = matching_tokens / len(norm_reference_answer)
 
     # Calculate f1
     f1 = (2 * precision * recall / (precision + recall)) if precision + recall > 0 else 0.0
@@ -44,8 +44,9 @@ def calculate_answer_f1(generated_answer: str, reference_answer: str) -> dict[st
     }
     
 
-def normalize_text(text: str) -> str:
+def normalize_text(text: str) -> list[str]:
     """
-    Normalize the given text: make it lowercase and remove punctuation.
+    Normalize the given text into tokens: make it lowercase, remove punctuation,
+    and drop the articles a/an/the, as in the official QASPER evaluator.
     """
-    return re.findall(r'\b\w+\b', text.lower())
+    return [token for token in re.findall(r'\b\w+\b', text.lower()) if token not in ("a", "an", "the")]
